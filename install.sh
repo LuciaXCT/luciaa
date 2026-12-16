@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# luciaa — unfiltered opencode + 9router installer  (v2.3)
+# luciaa — unfiltered opencode + 9router installer  (v3.1 · TUI)
 # Linux / macOS / Termux / WSL / VPS — portable, zero-friction, auto-heals
 #
 # Run:   bash <(curl -fsSL https://raw.githubusercontent.com/LuciaXCT/luciaa/main/install.sh)
@@ -14,6 +14,8 @@
 #       --no-path       do not touch shell rc files (PATH)
 #       --opencode <m>  auto | official | termux | glibc | skip
 #       --skip-opencode same as --opencode skip
+#       --no-tui        classic line-by-line output (no full-screen UI)
+#       --tui           force the full-screen UI (default when interactive)
 #   -h, --help          this help
 #
 # Env overrides: LUCIA_NAME, LUCIA_MODE, LUCIA_ASSUME_YES=1, LUCIA_NO_DEDUP=1,
@@ -43,6 +45,7 @@ ASSUME_YES=false
 DO_DEDUP=true
 DEDUP_ONLY=false
 ADD_PATH=true
+DO_CHECK=false
 ARG_NAME=""
 ARG_MODE=""
 OPENCODE_MODE="auto"
@@ -52,6 +55,7 @@ OPENCODE_MODE="auto"
 [ -n "${LUCIA_NAME:-}" ] && ARG_NAME="$LUCIA_NAME"
 [ -n "${LUCIA_MODE:-}" ] && ARG_MODE="$LUCIA_MODE"
 [ -n "${LUCIA_OPENCODE:-}" ] && OPENCODE_MODE="$LUCIA_OPENCODE"
+CURL_Q=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -67,8 +71,35 @@ while [ $# -gt 0 ]; do
     --skip-opencode) OPENCODE_MODE=skip ;;
     --opencode) shift; OPENCODE_MODE="${1:-auto}" ;;
     --opencode=*) OPENCODE_MODE="${1#*=}" ;;
+    --no-tui) LUCIA_NO_TUI=1 ;;
+    --tui) LUCIA_NO_TUI=0 ;;
+    --check) DO_CHECK=true ;;
     -h|--help)
-      sed -n '2,24p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//'
+      cat <<'HELP'
+luciaa — unfiltered opencode + 9router installer (v3.1 · TUI)
+
+Usage:  bash install.sh [flags]
+
+Flags:
+  -y, --yes           non-interactive (accept every default, no TUI)
+      --name <n>      display name (skips the name field)
+      --mode <1|2|3>  1=on-device  2=connect  3=skip router setup
+      --no-dedup      skip the duplicate-cleanup pass
+      --dedup-only    clean duplicates and exit
+      --no-path       do not touch shell rc files (PATH)
+      --opencode <m>  auto | official | termux | glibc | skip
+      --skip-opencode same as --opencode skip
+      --no-tui        classic line-by-line output
+      --tui           force the full-screen UI
+      --check         print a health report and exit (no install)
+  -h, --help          this help
+
+Env:  LUCIA_NAME LUCIA_MODE LUCIA_ASSUME_YES=1 LUCIA_NO_DEDUP=1 LUCIA_PATH=0
+      LUCIA_OPENCODE=auto|official|termux|glibc|skip LUCIA_NO_TUI=1
+      LUCIA_ROUTER_URL LUCIA_API_KEY
+
+TUI keys:  ↑/↓ move · ←/→ change · ⏎ edit/toggle · q quit
+HELP
       exit 0 ;;
     *) ;;
   esac
@@ -77,15 +108,34 @@ done
 
 # ─── helpers ───────────────────────────────────────────────────
 have() { command -v "$1" >/dev/null 2>&1; }
-log()  { printf '%s[%s]%s %s\n' "$C" "$1" "$X" "$2"; }
-ok()   { printf '%s  ✓ %s%s\n' "$G" "$1" "$X"; }
-warn() { printf '%s  ! %s%s\n' "$Y" "$1" "$X"; }
-err()  { printf '%s  ✗ %s%s\n' "$R" "$1" "$X"; }
-hr()   { printf '%s──────────────────────────────────────────────%s\n' "$D" "$X"; }
-die()  { err "$1"; exit 1; }
+log()  { if [ "$UI_ACTIVE" = true ]; then ui_log "$2"; else printf '%s[%s]%s %s\n' "$C" "$1" "$X" "$2"; fi; }
+ok()   { if [ "$UI_ACTIVE" = true ]; then ui_log "✓ $1"; else printf '%s  ✓ %s%s\n' "$G" "$1" "$X"; fi; }
+warn() { if [ "$UI_ACTIVE" = true ]; then UI_WARN_COUNT=$((UI_WARN_COUNT+1)); ui_log "! $1"; else printf '%s  ! %s%s\n' "$Y" "$1" "$X"; fi; }
+err()  { if [ "$UI_ACTIVE" = true ]; then ui_log "✗ $1"; else printf '%s  ✗ %s%s\n' "$R" "$1" "$X"; fi; }
+hr()   { [ "$UI_ACTIVE" = true ] && return 0; printf '%s──────────────────────────────────────────────%s\n' "$D" "$X"; }
+die()  {
+  if [ "$UI_ACTIVE" = true ]; then
+    ui_fail "$1"; ui_end
+    printf '%s  ✗ %s%s\n' "$R" "$1" "$X"
+  else
+    err "$1"
+  fi
+  exit 1
+}
+emit() {
+  if [ "$UI_ACTIVE" = true ]; then
+    local l
+    while IFS= read -r l; do [ -n "$l" ] && ui_log "   $l"; done <<< "${1:-}"
+  else
+    printf '%s\n' "${1:-}"
+  fi
+}
 
 ask() {
   local q="$1" def="${2:-Y}" ans hint
+  if [ "$UI_ACTIVE" = true ]; then
+    [ "$def" = "Y" ] && return 0 || return 1
+  fi
   if [ "$ASSUME_YES" = true ]; then
     [ "$def" = "Y" ] && return 0 || return 1
   fi
@@ -121,6 +171,10 @@ PREFIX_BIN=""
 # ─── spinner ───────────────────────────────────────────────────
 spin() {
   local msg="$1" pid="$2" i=0 frames='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
+  if [ "$UI_ACTIVE" = true ]; then
+    ui_spin_wait "$msg" "$pid"
+    return 0
+  fi
   while kill -0 "$pid" 2>/dev/null; do
     printf '\r%s [%s] %s' "$C" "${frames:i++%10:1}" "$msg"
     sleep 0.08
@@ -128,16 +182,785 @@ spin() {
   printf '\r\033[K'
 }
 
+#══════════════════════════════════════════════════════════════
+# UI MODULE — full-screen TUI (alt buffer, arrows, wizard, steps)
+#══════════════════════════════════════════════════════════════
+UI_ACTIVE=false
+UI_W=80; UI_H=24
+UI_B=(); UI_C=()
+UI_LOG=(); UI_LOG_MAX=400
+UI_LOGFILE="$HOME/.luciaa-install.log"
+UI_STEPS=("sources" "dedup" "deps + opencode" "helpers + PATH" "router + key" "config + agents" "plugins + persona" "hooks + verify")
+UI_STATE=()
+UI_STEPN=${#UI_STEPS[@]}
+UI_SCREEN=""
+UI_SPIN_MSG=""; UI_SPIN_FRAME=""; UI_SPIN_ROW=0; UI_SPIN_ELAPSED=0
+UI_WARN_COUNT=0
+UI_CHK=()
+UI_DONE_OPEN=0
+UI_ROUTER_URL=""
+UI_F_IDX=0
+UI_NAME="luciaa"; UI_MODE=1; UI_ROUTE="http://localhost:20128"
+UI_OC="auto"; UI_DEDUP="on"; UI_PATH="on"; UI_ACTION="install"
+UI_INPUT_VAL=""; UI_INPUT_RC=1
+UI_FIELDS=(name mode route opencode dedup path go)
+UI_ART=(
+'██╗     ██╗   ██╗ ██████╗ ██╗ █████╗   █████╗ '
+'██║     ██║   ██║██╔════╝ ██║██╔══██╗ ██╔══██╗'
+'██║     ██║   ██║██║      ██║███████║ ███████║'
+'██║     ██║   ██║██║      ██║██╔══██║ ██╔══██║'
+'███████╗╚██████╔╝╚██████╗ ██║██║  ██║ ██║  ██║'
+'╚══════╝ ╚═════╝  ╚═════╝ ╚═╝╚═╝  ╚═╝ ╚═╝  ╚═╝'
+)
+UI_ART_NARROW=(
+' _            _       '
+'| |_   _  ___(_) __ _ '
+'| | | | |/ __| |/ _` |'
+'| | |_| | (__| | (_| |'
+'|_|\__,_|\___|_|\__,_|'
+)
+UI_GRAD=($'\e[96m' $'\e[96m' $'\e[94m' $'\e[95m' $'\e[95m' $'\e[91m')
+case "${TERM:-}" in
+  *256color*) UI_GRAD=($'\e[38;5;45m' $'\e[38;5;51m' $'\e[38;5;39m' $'\e[38;5;63m' $'\e[38;5;171m' $'\e[38;5;207m') ;;
+esac
+
+ui_wanted() {
+  [ -t 0 ] && [ -t 1 ] || return 1
+  [ "${TERM:-dumb}" != "dumb" ] || return 1
+  [ "${LUCIA_NO_TUI:-0}" = "1" ] && return 1
+  [ "$ASSUME_YES" = true ] && return 1
+  ui_size
+  [ "$UI_H" -ge 16 ] && [ "$UI_W" -ge 40 ]
+}
+
+ui_size() {
+  local s
+  s=$(stty size 2>/dev/null) || s="24 80"
+  UI_H=${s%% *}; UI_W=${s##* }
+  case "$UI_H" in ''|*[!0-9]*) UI_H=24 ;; esac
+  case "$UI_W" in ''|*[!0-9]*) UI_W=80 ;; esac
+  [ "$UI_H" -lt 12 ] && UI_H=24
+  [ "$UI_W" -lt 20 ] && UI_W=80
+}
+
+ui_init() {
+  UI_ACTIVE=true
+  : > "$UI_LOGFILE" 2>/dev/null || UI_LOGFILE="/dev/null"
+  CURL_Q="-s"
+  stty -echo 2>/dev/null
+  printf '\e[?1049h\e[H\e[J\e[?25l'
+  trap 'ui_end' EXIT
+  trap 'ui_end; exit 130' INT TERM
+}
+
+ui_end() {
+  [ "$UI_ACTIVE" = true ] || return 0
+  UI_ACTIVE=false
+  CURL_Q=""
+  trap - EXIT INT TERM
+  stty echo 2>/dev/null
+  printf '\e[?25h\e[?1049l'
+}
+
+ui_reset() {
+  local i
+  UI_B=(); UI_C=()
+  for ((i=1;i<=UI_H;i++)); do UI_B[$i]=""; UI_C[$i]=""; done
+}
+
+ui_row() {
+  local r="$1" txt="$2" col="${3:-}" w=$((UI_W-1))
+  [ "${#txt}" -gt "$w" ] && txt="${txt:0:w}"
+  UI_B[$r]="$txt"; UI_C[$r]="$col"
+}
+
+ui_render() {
+  local i
+  printf '\e[H'
+  for ((i=1;i<=UI_H;i++)); do
+    printf '%s%s%s\e[K\r\n' "${UI_C[$i]:-}" "${UI_B[$i]:-}" "$X"
+  done
+  printf '\e[J'
+}
+
+ui_center_row() {
+  local r="$1" txt="$2" col="${3:-}" p
+  p=$(( (UI_W - ${#txt}) / 2 )); [ "$p" -lt 0 ] && p=0
+  ui_row "$r" "$(printf '%*s' "$p" '')$txt" "$col"
+}
+
+ui_ml() {
+  local cw=$((UI_W-4)) m
+  [ "$cw" -gt 88 ] && cw=88
+  m=$(( (UI_W-cw)/2 )); [ "$m" -lt 0 ] && m=0
+  printf '%*s' "$m" ''
+}
+
+ui_body_row() {
+  local r="$1" txt="$2" col="${3:-}"
+  ui_row "$r" "$(ui_ml)$txt" "$col"
+}
+
+ui_rule_row() {
+  local r="$1" cw=$((UI_W-4)) l="" i
+  [ "$cw" -gt 88 ] && cw=88
+  for ((i=0;i<cw;i++)); do l+="─"; done
+  ui_body_row "$r" "$l" "$D"
+}
+
+ui_key() {
+  local k="" k2="" k3=""
+  IFS= read -rsn1 k || { printf 'EOF'; return; }
+  if [ "$k" = $'\e' ]; then
+    IFS= read -rsn1 -t 0.05 k2 || k2=""
+    if [ -z "$k2" ]; then printf 'ESC'; return; fi
+    IFS= read -rsn1 -t 0.05 k3 || k3=""
+    case "$k2$k3" in
+      "[A") printf 'UP' ;; "[B") printf 'DOWN' ;;
+      "[C") printf 'RIGHT' ;; "[D") printf 'LEFT' ;;
+      *) printf 'ESC' ;;
+    esac
+    return
+  fi
+  case "$k" in
+    ""|$'\n'|$'\r') printf 'ENTER' ;;
+    $'\t') printf 'TAB' ;;
+    $'\x7f'|$'\b') printf 'BACKSPACE' ;;
+    $'\x03') printf 'CTRL_C' ;;
+    *) printf '%s' "$k" ;;
+  esac
+}
+
+ui_log() {
+  UI_LOG+=("$1")
+  local n=${#UI_LOG[@]}
+  if [ "$n" -gt "$UI_LOG_MAX" ]; then
+    UI_LOG=("${UI_LOG[@]:$((n-UI_LOG_MAX))}")
+  fi
+  printf '%s\n' "$1" >> "$UI_LOGFILE" 2>/dev/null
+  [ "$UI_ACTIVE" = true ] && [ "$UI_SCREEN" = "install" ] && ui_draw_install
+}
+
+ui_mode_label() {
+  case "$1" in
+    1) printf 'on-device · opencode + 9router here' ;;
+    2) printf 'connect · router on another machine' ;;
+    3) printf 'skip · config only' ;;
+    *) printf 'on-device' ;;
+  esac
+}
+
+ui_status_icon() {
+  case "$1" in
+    ok)      printf '%s✓%s' "$G" "$X" ;;
+    warn)    printf '%s!%s' "$Y" "$X" ;;
+    fail)    printf '%s✗%s' "$R" "$X" ;;
+    skip)    printf '%s–%s' "$D" "$X" ;;
+    running) printf '%s◉%s' "$C" "$X" ;;
+    *)       printf '%s○%s' "$D" "$X" ;;
+  esac
+}
+
+ui_paint_spin() {
+  [ "$UI_ACTIVE" = true ] || return 0
+  [ "$UI_SPIN_ROW" -gt 0 ] || return 0
+  local txt
+  if [ -n "$UI_SPIN_MSG" ]; then
+    txt="$UI_SPIN_FRAME ${UI_SPIN_MSG} · ${UI_SPIN_ELAPSED}s"
+    printf '\e[%d;1H\e[K%s%s%s' "$UI_SPIN_ROW" "$(ui_ml)" "$C$txt$X"
+  else
+    printf '\e[%d;1H\e[K' "$UI_SPIN_ROW"
+  fi
+}
+
+ui_spin_wait() {
+  local msg="$1" pid="$2" i=0 t0=$SECONDS frames='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
+  if [ "$UI_ACTIVE" != true ] || [ "$UI_SCREEN" != "install" ]; then
+    while kill -0 "$pid" 2>/dev/null; do sleep 0.2; done
+    return 0
+  fi
+  UI_SPIN_MSG="$msg"
+  while kill -0 "$pid" 2>/dev/null; do
+    UI_SPIN_FRAME="${frames:i%10:1}"; i=$((i+1))
+    UI_SPIN_ELAPSED=$((SECONDS-t0))
+    ui_paint_spin
+    sleep 0.1
+  done
+  UI_SPIN_MSG=""
+  ui_draw_install
+}
+
+ui_step() {
+  [ "$UI_ACTIVE" = true ] || return 0
+  local idx="$1" state="$2"
+  [ "$idx" -ge 0 ] && [ "$idx" -lt "$UI_STEPN" ] || return 0
+  UI_STATE[$idx]="$state"
+  [ "$UI_SCREEN" = "install" ] && ui_draw_install
+}
+
+ui_begin_install() {
+  local i
+  for ((i=0;i<UI_STEPN;i++)); do UI_STATE[$i]="pending"; done
+  UI_SCREEN="install"
+  ui_draw_install
+}
+
+ui_draw_install() {
+  [ "$UI_ACTIVE" = true ] || return 0
+  ui_size
+  ui_reset
+  local r=1 i ic done_n=0 pct barw filled bar logn start show
+  ui_body_row "$r" "▚▞ luciaa · installer" "$C$B"; r=$((r+1))
+  ui_rule_row "$r"; r=$((r+1))
+  ui_body_row "$r" "os: $OS_LABEL" "$D"; r=$((r+1))
+  ui_body_row "$r" "target: $TARGET" "$D"; r=$((r+1))
+  r=$((r+1))
+
+  for ((i=0;i<UI_STEPN;i++)); do
+    case "${UI_STATE[$i]}" in
+      ok|warn|fail|skip) done_n=$((done_n+1)) ;;
+    esac
+  done
+  pct=$(( done_n * 100 / UI_STEPN ))
+  barw=$(( UI_W - 26 )); [ "$barw" -gt 36 ] && barw=36; [ "$barw" -lt 10 ] && barw=10
+  filled=$(( pct * barw / 100 ))
+  bar=""
+  for ((i=0;i<barw;i++)); do
+    if [ "$i" -lt "$filled" ]; then bar+="█"; else bar+="░"; fi
+  done
+  ui_body_row "$r" "progress  ${G}${bar}${X}  ${pct}%" ""; r=$((r+1))
+  r=$((r+1))
+
+  for ((i=0;i<UI_STEPN;i++)); do
+    ic=$(ui_status_icon "${UI_STATE[$i]}")
+    local lbl="${UI_STEPS[$i]}"
+    if [ "${UI_STATE[$i]}" = "running" ]; then
+      ui_body_row "$r" "  ${C}◉${X} ${B}${lbl}${X}" ""
+    else
+      ui_body_row "$r" "  ${ic} ${lbl}" "$D"
+    fi
+    r=$((r+1))
+  done
+
+  r=$((r+1))
+  UI_SPIN_ROW=$r
+  r=$((r+1))
+
+  if [ -n "$UI_SPIN_MSG" ]; then
+    ui_body_row "$r" "  ${C}${UI_SPIN_FRAME} ${UI_SPIN_MSG}${X}" ""; r=$((r+1))
+  elif [ "${UI_STATE[${#UI_STATE[@]}-1]}" = "running" ]; then
+    ui_body_row "$r" "  ${C}◉ working…${X}" ""; r=$((r+1))
+  else
+    ui_body_row "$r" ""; r=$((r+1))
+  fi
+  r=$((r+1))
+
+  ui_body_row "$r" "log" "$D"; r=$((r+1))
+  logn=${#UI_LOG[@]}
+  show=$(( UI_H - r - 1 ))
+  [ "$show" -lt 0 ] && show=0
+  start=$(( logn - show ))
+  [ "$start" -lt 0 ] && start=0
+  for ((i=start;i<logn;i++)); do
+    ui_body_row "$r" "  ${D}${UI_LOG[$i]}${X}" ""
+    r=$((r+1))
+  done
+
+  ui_body_row "$UI_H" "keep this window open · full log: $UI_LOGFILE" "$D"
+  ui_render
+  [ -n "$UI_SPIN_MSG" ] && ui_paint_spin
+}
+
+ui_prompt_text() {
+  # $1 title, $2 initial, $3 secret(0/1)
+  local title="$1" val="$2" secret="${3:-0}" k shown touched=0
+  UI_INPUT_VAL="$val"; UI_INPUT_RC=1
+  while :; do
+    ui_size; ui_reset
+    ui_center_row $((UI_H/2-2)) "$title" "$B"
+    if [ "$secret" = "1" ]; then
+      shown=""
+      local i
+      for ((i=0;i<${#val};i++)); do shown+="•"; done
+    else
+      shown="$val"
+    fi
+    ui_center_row $((UI_H/2)) "  ${shown}█" "$C"
+    ui_center_row $((UI_H/2+2)) "⏎ confirm    esc cancel    ⌫ erase" "$D"
+    ui_render
+    k=$(ui_key)
+    case "$k" in
+      ENTER) UI_INPUT_VAL="$val"; UI_INPUT_RC=0; return 0 ;;
+      ESC|CTRL_C|EOF) return 1 ;;
+      BACKSPACE) val="${val%?}"; touched=1 ;;
+      UP|DOWN|LEFT|RIGHT|TAB) : ;;
+      *)
+        if [ "$touched" = "0" ]; then val="$k"; touched=1; else val+="$k"; fi ;;
+    esac
+  done
+}
+
+ui_confirm() {
+  # $1 title $2 body ; 0 = yes, 1 = no
+  local title="$1" body="$2" k
+  while :; do
+    ui_size; ui_reset
+    ui_center_row $((UI_H/2-2)) "$title" "$B"
+    ui_center_row $((UI_H/2)) "$body" ""
+    ui_center_row $((UI_H/2+2)) "⏎ yes    esc no" "$D"
+    ui_render
+    k=$(ui_key)
+    case "$k" in
+      ENTER) return 0 ;;
+      ESC|CTRL_C|EOF|q|Q) return 1 ;;
+    esac
+  done
+}
+
+ui_welcome() {
+  local r i l tdisp note l1 l2 l3
+  while :; do
+    ui_size; ui_reset
+    tdisp="$TARGET"
+    case "$TARGET" in "$HOME"*) tdisp="~${TARGET#"$HOME"}" ;; esac
+    if [ "${#tdisp}" -gt 40 ]; then
+      tdisp="${tdisp:0:19}…${tdisp: -19}"
+    fi
+    note="fresh install"
+    [ -f "$TARGET/opencode.json" ] && note="update in place"
+    l1=$(printf '  %-9s %s' "platform" "$OS_LABEL")
+    l2=$(printf '  %-9s %s' "target" "$tdisp")
+    l3=$(printf '  %-9s %s' "status" "$note")
+    local wmax=${#l1}
+    [ "${#l2}" -gt "$wmax" ] && wmax=${#l2}
+    [ "${#l3}" -gt "$wmax" ] && wmax=${#l3}
+    l1=$(printf '%-*s' "$wmax" "$l1")
+    l2=$(printf '%-*s' "$wmax" "$l2")
+    l3=$(printf '%-*s' "$wmax" "$l3")
+    r=$(( (UI_H - 18) / 2 )); [ "$r" -lt 1 ] && r=1
+    if [ "$UI_W" -ge 52 ]; then
+      i=0
+      for l in "${UI_ART[@]}"; do
+        ui_center_row $((r+i)) "$l" "${UI_GRAD[$i]}"; i=$((i+1))
+      done
+      r=$((r+7))
+    else
+      i=0
+      for l in "${UI_ART_NARROW[@]}"; do
+        ui_center_row $((r+i)) "$l" "${UI_GRAD[$i]}"; i=$((i+1))
+      done
+      r=$((r+6))
+    fi
+    ui_center_row "$r" "·   ───────────────   ·" "$D"; r=$((r+1))
+    ui_center_row "$r" "" ""
+    ui_center_row "$r" "unfiltered opencode + adult" "$B"; r=$((r+1))
+    ui_center_row "$r" "installer v3.1 · full-screen" "$D"; r=$((r+1))
+    ui_center_row "$r" "" ""
+    ui_center_row "$r" "$l1" "$D"; r=$((r+1))
+    ui_center_row "$r" "$l2" "$D"; r=$((r+1))
+    if [ "$note" = "fresh install" ]; then
+      ui_center_row "$r" "$l3" "$G"
+    else
+      ui_center_row "$r" "$l3" "$Y"
+    fi
+    r=$((r+1))
+    ui_center_row "$r" "" ""
+    ui_center_row "$r" "wizard   name · brain · opencode · key" "$D"; r=$((r+1))
+    ui_center_row "$r" "then     dedup · install · config · verify" "$D"; r=$((r+1))
+    ui_center_row $((UI_H-2)) "⏎  start        c  check        q  quit" "$B"
+    ui_render
+    case "$(ui_key)" in
+      ENTER) return 0 ;;
+      c|C) ui_check ;;
+      q|Q|ESC|CTRL_C|EOF) return 1 ;;
+    esac
+  done
+}
+
+ui_setup() {
+  local k i r f lbl val hint oc_lbl mode_lbl
+  # hydrate from flags / env
+  UI_NAME="${ARG_NAME:-luciaa}"
+  UI_MODE="${ARG_MODE:-1}"
+  case "$UI_MODE" in 1|2|3) ;; *) UI_MODE=1 ;; esac
+  UI_ROUTE="${UI_ROUTER_URL:-${LUCIA_ROUTER_URL:-http://localhost:20128}}"
+  UI_OC="${OPENCODE_MODE:-auto}"
+  [ "$DO_DEDUP" = true ] && UI_DEDUP="on" || UI_DEDUP="off"
+  [ "$ADD_PATH" = true ] && UI_PATH="on" || UI_PATH="off"
+  UI_F_IDX=0
+  [ "${UI_FIELDS[0]}" = "name" ] || UI_F_IDX=0
+
+  while :; do
+    ui_size; ui_reset
+    r=2
+    ui_body_row "$r" "setup" "$C$B"; r=$((r+1))
+    ui_rule_row "$r"; r=$((r+1))
+    r=$((r+1))
+
+    for ((i=0;i<${#UI_FIELDS[@]};i++)); do
+      f="${UI_FIELDS[$i]}"
+      [ "$f" = "route" ] && [ "$UI_MODE" != "2" ] && continue
+      case "$f" in
+        name)     lbl="name";       val="$UI_NAME" ;;
+        mode)     lbl="brain";      val="$(ui_mode_label "$UI_MODE")" ;;
+        route)    lbl="router";     val="$UI_ROUTE" ;;
+        opencode) lbl="opencode";   val="$UI_OC  (auto → glibc on Termux)" ;;
+        dedup)    lbl="clean dupes"; val="$UI_DEDUP" ;;
+        path)     lbl="shell PATH"; val="$UI_PATH" ;;
+        go)       lbl="";           val="[  START  ]" ;;
+      esac
+      if [ "$i" = "$UI_F_IDX" ]; then
+        ui_body_row "$r" "  ${C}▶${X} $(printf '%-11s' "$lbl") ${B}${val}${X}" ""
+      else
+        ui_body_row "$r" "    $(printf '%-11s' "$lbl") $val" "$D"
+      fi
+      r=$((r+1))
+    done
+
+    r=$((r+1))
+    case "${UI_FIELDS[$UI_F_IDX]}" in
+      name)     hint="what luciaa calls you — baked into the personas" ;;
+      mode)     hint="where the brain runs" ;;
+      route)    hint="9router base URL · LAN ip when it runs elsewhere" ;;
+      opencode) hint="auto · official · termux · glibc · skip" ;;
+      dedup)    hint="retire duplicate opencode/9router installs (backed up)" ;;
+      path)     hint="write PATH into .bashrc / .zshrc" ;;
+      *)        hint="start the installation" ;;
+    esac
+    ui_body_row "$r" "$hint" "$D"; r=$((r+1))
+    r=$((r+1))
+    ui_body_row "$r" "↑/↓ move   ←/→ change   ⏎ edit/toggle   q quit" "$D"
+    ui_render
+
+    k=$(ui_key)
+    case "$k" in
+      q|Q|ESC|CTRL_C|EOF) return 1 ;;
+      UP)
+        UI_F_IDX=$((UI_F_IDX-1)); [ "$UI_F_IDX" -lt 0 ] && UI_F_IDX=$(( ${#UI_FIELDS[@]} - 1 ))
+        while [ "${UI_FIELDS[$UI_F_IDX]}" = "route" ] && [ "$UI_MODE" != "2" ]; do
+          UI_F_IDX=$((UI_F_IDX-1)); [ "$UI_F_IDX" -lt 0 ] && UI_F_IDX=$(( ${#UI_FIELDS[@]} - 1 ))
+        done ;;
+      DOWN)
+        UI_F_IDX=$((UI_F_IDX+1)); [ "$UI_F_IDX" -ge "${#UI_FIELDS[@]}" ] && UI_F_IDX=0
+        while [ "${UI_FIELDS[$UI_F_IDX]}" = "route" ] && [ "$UI_MODE" != "2" ]; do
+          UI_F_IDX=$((UI_F_IDX+1)); [ "$UI_F_IDX" -ge "${#UI_FIELDS[@]}" ] && UI_F_IDX=0
+        done ;;
+      LEFT|RIGHT|ENTER)
+        f="${UI_FIELDS[$UI_F_IDX]}"
+        local step=1
+        [ "$k" = "LEFT" ] && step=-1
+        case "$f" in
+          name)
+            if [ "$k" = "ENTER" ]; then
+              if ui_prompt_text "what should luciaa call you?" "$UI_NAME" 0; then
+                UI_NAME="${UI_INPUT_VAL//\"/}"
+                [ -z "$UI_NAME" ] && UI_NAME="luciaa"
+              fi
+            fi ;;
+          route)
+            if [ "$k" = "ENTER" ]; then
+              if ui_prompt_text "9router base URL" "$UI_ROUTE" 0; then
+                [ -n "$UI_INPUT_VAL" ] && UI_ROUTE="$UI_INPUT_VAL"
+              fi
+            fi ;;
+          mode)
+            UI_MODE=$(( UI_MODE + step )); [ "$UI_MODE" -gt 3 ] && UI_MODE=1; [ "$UI_MODE" -lt 1 ] && UI_MODE=3 ;;
+          opencode)
+            local -a ocl=(auto glibc termux official skip)
+            local oi=0 j
+            for ((j=0;j<${#ocl[@]};j++)); do [ "${ocl[$j]}" = "$UI_OC" ] && oi=$j; done
+            oi=$(( oi + step )); [ "$oi" -lt 0 ] && oi=$(( ${#ocl[@]} - 1 )); [ "$oi" -ge "${#ocl[@]}" ] && oi=0
+            UI_OC="${ocl[$oi]}" ;;
+          dedup)  [ "$UI_DEDUP" = "on" ] && UI_DEDUP="off" || UI_DEDUP="on" ;;
+          path)   [ "$UI_PATH" = "on" ] && UI_PATH="off" || UI_PATH="on" ;;
+          go)
+            if [ "$k" = "ENTER" ]; then
+              UI_NAME="${UI_NAME:-luciaa}"; UI_NAME="${UI_NAME//\"/}"
+              return 0
+            fi ;;
+        esac ;;
+    esac
+  done
+}
+
+ui_preauth_sudo() {
+  [ "$IS_TERMUX" = true ] && return 0
+  [ "$(id -u 2>/dev/null)" = "0" ] && return 0
+  have sudo || return 0
+  sudo -n true 2>/dev/null && return 0
+  ui_end
+  printf 'luciaa needs sudo for system packages — authorize now.\n'
+  sudo -v || printf 'sudo not authorized — apt steps may fail later.\n'
+  printf 'press enter to continue… '
+  read -r _ 2>/dev/null
+  ui_init
+}
+
+ui_fail() {
+  [ "$UI_ACTIVE" = true ] || return 0
+  ui_size; ui_reset
+  ui_center_row $((UI_H/2-3)) "install failed" "$R$B"
+  ui_center_row $((UI_H/2-1)) "$1" ""
+  ui_center_row $((UI_H/2+1)) "full log: $UI_LOGFILE" "$D"
+  ui_center_row $((UI_H/2+3)) "⏎ close" "$D"
+  ui_render
+  ui_key >/dev/null
+}
+
+ui_check_gather() {
+  UI_CHK=()
+  local v base cfg rc wired=0 note
+  UI_CHK+=("installer|v3.1|ok")
+  UI_CHK+=("os|$OS_LABEL · $(uname -m 2>/dev/null)|ok")
+  if have curl; then
+    v=$(curl --version 2>/dev/null | head -1 | cut -d' ' -f2)
+    if [ -n "$v" ]; then UI_CHK+=("curl|$v|ok"); else UI_CHK+=("curl|installed · broken libs|fail"); fi
+  else
+    UI_CHK+=("curl|missing|fail")
+  fi
+  if have git; then UI_CHK+=("git|$(git --version 2>/dev/null | cut -d' ' -f3)|ok"); else UI_CHK+=("git|missing|fail"); fi
+  if have node; then UI_CHK+=("node|$(node -v 2>/dev/null)|ok"); else UI_CHK+=("node|missing|warn"); fi
+  if have npm; then UI_CHK+=("npm|$(npm -v 2>/dev/null)|ok"); else UI_CHK+=("npm|missing|warn"); fi
+  if have opencode; then
+    v=$(timeout 4 opencode --version </dev/null 2>/dev/null | head -1 | tr -d '\n')
+    if [ -n "$v" ]; then
+      UI_CHK+=("opencode|$v|ok")
+    else
+      UI_CHK+=("opencode|installed · not runnable|fail")
+    fi
+  else
+    UI_CHK+=("opencode|missing|warn")
+  fi
+  R9_BIN=""
+  resolve_r9
+  if have_r9; then
+    v=$(r9_version 2>/dev/null)
+    UI_CHK+=("9router|${v:-present}|ok")
+  elif have npx; then
+    UI_CHK+=("9router|npx runtime only|warn")
+  else
+    UI_CHK+=("9router|missing|fail")
+  fi
+  base="http://localhost:20128"
+  cfg="$TARGET/opencode.json"
+  if [ -f "$cfg" ]; then
+    v=$(grep -o '"baseURL"[[:space:]]*:[[:space:]]*"[^"]*"' "$cfg" 2>/dev/null | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
+    [ -n "$v" ] && base="${v%/v1}"
+  fi
+  rc=$(curl -s -m 2 -o /dev/null -w '%{http_code}' "$base/v1/models" 2>/dev/null)
+  if [ "$rc" = "200" ]; then UI_CHK+=("router|$base · up|ok"); else UI_CHK+=("router|$base · down|warn"); fi
+  if [ -f "$cfg" ]; then
+    if grep -q 'YOUR_9ROUTER_KEY_HERE' "$cfg" 2>/dev/null; then
+      UI_CHK+=("config|present · key missing|warn")
+    else
+      UI_CHK+=("config|present · key set|ok")
+    fi
+  else
+    UI_CHK+=("config|missing|warn")
+  fi
+  if [ -x "$TARGET/luciaa-serve" ] && [ -x "$TARGET/luciaa-doctor" ]; then
+    UI_CHK+=("helpers|serve + doctor installed|ok")
+  else
+    UI_CHK+=("helpers|incomplete|warn")
+  fi
+  for note in "$HOME/.bashrc" "$HOME/.zshrc"; do
+    grep -q 'luciaa: opencode + helpers on PATH' "$note" 2>/dev/null && wired=1
+  done
+  if [ "$wired" = "1" ]; then UI_CHK+=("PATH|wired in shell rc|ok"); else UI_CHK+=("PATH|rc line missing|warn"); fi
+  v=$(ls -d "$HOME"/.luciaa-dedup-backup-* 2>/dev/null | wc -l | tr -d ' ')
+  if [ "${v:-0}" -gt 0 ]; then UI_CHK+=("backups|$v snapshot(s)|ok"); else UI_CHK+=("backups|none yet|skip"); fi
+}
+
+ui_check_text() {
+  ui_check_gather
+  local e lbl val st ic c fails=0
+  printf '%sluciaa checkup · v3.1%s\n\n' "$B" "$X"
+  for e in "${UI_CHK[@]}"; do
+    lbl="${e%%|*}"; e="${e#*|}"; val="${e%%|*}"; st="${e#*|}"
+    case "$st" in
+      ok)   ic="✓"; c="$G" ;;
+      warn) ic="!"; c="$Y" ;;
+      fail) ic="✗"; c="$R"; fails=$((fails+1)) ;;
+      *)    ic="–"; c="$D" ;;
+    esac
+    printf '  %s%s%s %-11s %s\n' "$c" "$ic" "$X" "$lbl" "$val"
+  done
+  printf '\n'
+  [ "$fails" -gt 0 ] && return 1 || return 0
+}
+
+ui_check() {
+  local k e lbl val st ic r
+  while :; do
+    ui_check_gather
+    ui_size; ui_reset
+    r=2
+    ui_body_row "$r" "checkup" "$C$B"; r=$((r+1))
+    ui_rule_row "$r"; r=$((r+2))
+    for e in "${UI_CHK[@]}"; do
+      lbl="${e%%|*}"; e="${e#*|}"; val="${e%%|*}"; st="${e#*|}"
+      ic=$(ui_status_icon "$st")
+      ui_body_row "$r" "  ${ic} $(printf '%-10s' "$lbl") ${val}" ""
+      r=$((r+1))
+    done
+    ui_body_row "$UI_H" "r  refresh        ⏎  back" "$D"
+    ui_render
+    k=$(ui_key)
+    case "$k" in
+      ENTER|ESC|q|Q) return 0 ;;
+      CTRL_C|EOF) return 1 ;;
+    esac
+  done
+}
+
+ui_svc_status() {
+  local k f out l r
+  while :; do
+    if [ -x "$BIN_DIR/luciaa-serve" ]; then f="$BIN_DIR/luciaa-serve"
+    elif [ -x "$TARGET/luciaa-serve" ]; then f="$TARGET/luciaa-serve"
+    else f=""; fi
+    if [ -n "$f" ]; then out=$("$f" status 2>&1 | head -n 24); else out="luciaa-serve not installed"; fi
+    ui_size; ui_reset
+    r=2
+    ui_body_row "$r" "services" "$C$B"; r=$((r+1))
+    ui_rule_row "$r"; r=$((r+2))
+    while IFS= read -r l; do
+      ui_body_row "$r" "  $l" ""; r=$((r+1))
+      [ "$r" -ge "$((UI_H-2))" ] && break
+    done <<< "$out"
+    ui_body_row "$UI_H" "r  refresh        ⏎  back" "$D"
+    ui_render
+    k=$(ui_key)
+    case "$k" in r|R) : ;; *) return 0 ;; esac
+  done
+}
+
+ui_run_doctor() {
+  local f out l r
+  if [ -x "$TARGET/luciaa-doctor" ]; then f="$TARGET/luciaa-doctor"
+  elif [ -x "$BIN_DIR/luciaa-doctor" ]; then f="$BIN_DIR/luciaa-doctor"
+  else f=""; fi
+  ui_size; ui_reset
+  ui_body_row 2 "doctor" "$C$B"
+  ui_rule_row 3
+  if [ -z "$f" ]; then
+    ui_body_row 5 "luciaa-doctor not installed" "$Y"
+  else
+    ui_body_row 5 "running luciaa-doctor --fix · this can take a moment" "$D"
+  fi
+  ui_body_row "$UI_H" "⏎ back" "$D"
+  ui_render
+  if [ -n "$f" ]; then
+    out=$("$f" --fix 2>&1 | tail -n "$((UI_H-8))")
+    ui_size; ui_reset
+    ui_body_row 2 "doctor output" "$C$B"
+    ui_rule_row 3
+    r=5
+    while IFS= read -r l; do
+      ui_body_row "$r" "  $l" ""; r=$((r+1))
+      [ "$r" -ge "$((UI_H-1))" ] && break
+    done <<< "$out"
+    ui_body_row "$UI_H" "⏎ back" "$D"
+    ui_render
+  fi
+  ui_key >/dev/null
+}
+
+ui_log_view() {
+  local k l r n
+  ui_size; ui_reset
+  ui_body_row 2 "log" "$C$B"
+  ui_rule_row 3
+  n=$((UI_H-8)); [ "$n" -lt 3 ] && n=3
+  r=5
+  while IFS= read -r l; do
+    ui_body_row "$r" "  $l" "$D"; r=$((r+1))
+    [ "$r" -ge "$((UI_H-1))" ] && break
+  done < <(tail -n "$n" "$UI_LOGFILE" 2>/dev/null)
+  if [ "$r" -eq 5 ]; then
+    ui_body_row 5 "  (log is empty)" "$D"
+  fi
+  ui_body_row "$UI_H" "⏎ back" "$D"
+  ui_render
+  k=$(ui_key)
+}
+
+ui_done() {
+  local r k note=""
+  while :; do
+    ui_size; ui_reset; UI_SCREEN="done"
+    r=3
+    ui_center_row "$r" "·  ───────────────────  ·" "$D"; r=$((r+1))
+    ui_center_row "$r" "✓  luciaa INSTALLED" "$G$B"; r=$((r+1))
+    ui_center_row "$r" "·  ───────────────────  ·" "$D"; r=$((r+2))
+    ui_body_row "$r" "name      $USERNAME" ""; r=$((r+1))
+    ui_body_row "$r" "brain     $(ui_mode_label "$MODE")" ""; r=$((r+1))
+    ui_body_row "$r" "router    $ROUTER_URL" ""; r=$((r+1))
+    if [ -n "$API_KEY" ]; then
+      ui_body_row "$r" "api key   $(mask "$API_KEY")" ""; r=$((r+1))
+    else
+      ui_body_row "$r" "api key   not set yet — luciaa-serve key --manual" "$Y"; r=$((r+1))
+    fi
+    if [ "$UI_WARN_COUNT" -gt 0 ]; then
+      ui_body_row "$r" "warnings  $UI_WARN_COUNT — press l for the log" "$Y"; r=$((r+1))
+    fi
+    r=$((r+1))
+    ui_body_row "$r" "next" "$D"; r=$((r+1))
+    ui_body_row "$r" "  opencode" "$G"; r=$((r+1))
+    if [ "$IS_TERMUX" = true ]; then
+      ui_body_row "$r" "  luciaa-serve            (router + watchdog)" "$D"; r=$((r+1))
+    fi
+    ui_body_row "$r" "  luciaa-doctor --fix" "$D"; r=$((r+1))
+    if [ -n "$note" ]; then
+      ui_center_row "$((UI_H-4))" "$note" "$Y"
+    fi
+    ui_center_row "$((UI_H-3))" "o open opencode    s services    d doctor    l log" "$D"
+    ui_center_row "$((UI_H-1))" "⏎  finish" "$B"
+    ui_render
+    k=$(ui_key)
+    case "$k" in
+      ENTER|q|Q|ESC|CTRL_C|EOF) return 0 ;;
+      o|O)
+        if have opencode && timeout 4 opencode --version </dev/null >/dev/null 2>&1; then
+          UI_DONE_OPEN=1; return 0
+        fi
+        note="opencode is not runnable in this shell" ;;
+      s|S) ui_svc_status ;;
+      d|D) ui_run_doctor ;;
+      l|L) ui_log_view ;;
+    esac
+  done
+}
+
+#══════════════════════════════════════════════════════════════
+# END UI MODULE
+#══════════════════════════════════════════════════════════════
+
 # ─── cross-OS 9router resolver ────────────────────────────────
 R9_BIN=""
 resolve_r9() {
   [ -n "$R9_BIN" ] && return 0
-  if have 9router && 9router --version >/dev/null 2>&1; then R9_BIN="9router"; return 0; fi
+  local c
+  # never execute the binary to probe it — 9router's cli does runtime self-heal
+  # work before arg parsing and hangs when a tty is attached
+  if have 9router; then R9_BIN="9router"; return 0; fi
   for c in "$PREFIX/lib/node_modules/9router/cli.js" "$HOME/.local/lib/node_modules/9router/cli.js" "/usr/lib/node_modules/9router/cli.js" "/usr/local/lib/node_modules/9router/cli.js" "$HOME/.npm-global/lib/node_modules/9router/cli.js" "$HOME/.npm/lib/node_modules/9router/cli.js"; do
     [ -f "$c" ] && R9_BIN="node $c" && return 0
   done
   if have npx; then R9_BIN="npx -y 9router"; return 0; fi
   R9_BIN="9router"
+}
+
+r9_version() {
+  local pj="" bin
+  bin=$(command -v 9router 2>/dev/null) || bin=""
+  if [ -n "$bin" ]; then
+    pj="$(dirname "$(readlink -f "$bin" 2>/dev/null || echo "$bin")")/package.json"
+  elif [ -n "$R9_BIN" ] && [ "${R9_BIN#node }" != "$R9_BIN" ]; then
+    pj="$(dirname "${R9_BIN#node }")/package.json"
+  fi
+  [ -f "$pj" ] || return 1
+  sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$pj" | head -1
 }
 
 # heal a shebang for Termux (no /usr/bin/env, no /bin/bash)
@@ -162,7 +985,14 @@ heal_r9_shebang() {
   done
 }
 
-have_r9() { resolve_r9; $R9_BIN --version >/dev/null 2>&1; }
+have_r9() {
+  [ -n "$R9_BIN" ] || resolve_r9
+  case "$R9_BIN" in
+    "npx -y 9router") have npx ;;
+    "node "*) [ -f "${R9_BIN#node }" ] ;;
+    *) have "$R9_BIN" ;;
+  esac
+}
 
 wait_for_router() {
   local url="${1:-http://localhost:20128}" tries="${2:-20}" i=0
@@ -358,10 +1188,42 @@ run_dedup() {
   hr
 }
 
-# ─── banner ────────────────────────────────────────────────────
-clear 2>/dev/null || true
-printf '%s' "$C"
-cat <<'ART'
+# ─── platform label ────────────────────────────────────────────
+OS_LABEL="Linux"
+[ "$OS" = "mac" ] && OS_LABEL="macOS"
+[ "$IS_WSL" = true ] && OS_LABEL="WSL ($OS)"
+[ "$IS_TERMUX" = true ] && OS_LABEL="Termux (Android)"
+
+# ─── health report (--check) ───────────────────────────────────
+if [ "$DO_CHECK" = true ]; then
+  ui_check_text
+  exit $?
+fi
+
+# ─── TUI or classic? ───────────────────────────────────────────
+TUI_OK=false
+if [ "${LUCIA_TUI:-}" = "1" ]; then
+  TUI_OK=true
+elif [ "$DEDUP_ONLY" != true ] && ui_wanted; then
+  TUI_OK=true
+fi
+if [ "$TUI_OK" = true ]; then
+  ui_init
+  if ! ui_welcome; then ui_end; exit 0; fi
+  if ! ui_setup; then ui_end; exit 0; fi
+  ARG_NAME="$UI_NAME"
+  ARG_MODE="$UI_MODE"
+  OPENCODE_MODE="$UI_OC"
+  [ "$UI_DEDUP" = "on" ] && DO_DEDUP=true || DO_DEDUP=false
+  [ "$UI_PATH" = "on" ] && ADD_PATH=true || ADD_PATH=false
+  UI_ROUTER_URL="$UI_ROUTE"
+  ui_preauth_sudo
+  ui_begin_install
+  log "os" "$OS_LABEL"
+else
+  clear 2>/dev/null || true
+  printf '%s' "$C"
+  cat <<'ART'
     ██╗   ██╗██╗  ██████╗ ███╗   ██╗
     ██║   ██║██║  ██╔══██╗████╗  ██║
     ██║   ██║██║  ██║  ██║██╔██╗ ██║
@@ -369,23 +1231,24 @@ cat <<'ART'
      ╚████╔╝ ██║  ██████╔╝██║ ╚████║
       ╚═══╝  ╚═╝  ╚═════╝ ╚═╝  ╚═══╝
 ART
-printf '%s\n' "$X"
-printf '%s   luciaa · unfiltered opencode + adult · v2.3%s\n\n' "$B" "$X"
+  printf '%s\n' "$X"
+  printf '%s   luciaa · unfiltered opencode + adult · v3.1%s\n\n' "$B" "$X"
+  log "os" "$OS_LABEL"
+fi
 
-OS_LABEL="Linux"
-[ "$OS" = "mac" ] && OS_LABEL="macOS"
-[ "$IS_WSL" = true ] && OS_LABEL="WSL ($OS)"
-[ "$IS_TERMUX" = true ] && OS_LABEL="Termux (Android)"
-log "os" "$OS_LABEL"
-
+ui_step 0 running
 resolve_src
 [ -n "$SRC_DIR" ] && ok "sources: $SRC_DIR" || warn "sources: raw GitHub fallback"
+ui_step 0 ok
 
 # ─── dedup (before installation) ──────────────────────────────
+ui_step 1 running
 if [ "$DO_DEDUP" = true ]; then
   run_dedup
+  ui_step 1 ok
 else
   warn "duplicate cleanup skipped (--no-dedup)"
+  ui_step 1 skip
 fi
 
 if [ "$DEDUP_ONLY" = true ]; then
@@ -406,7 +1269,11 @@ if [ -z "$USERNAME" ]; then
 fi
 USERNAME=${USERNAME:-luciaa}
 USERNAME=${USERNAME//\"/}
-printf '%s  preview: %s[🤑luciaa] wazzup %s 😭✌️ what are we cooking%s\n\n' "$D" "$G" "$USERNAME" "$X"
+if [ "$UI_ACTIVE" = true ]; then
+  ui_log "greeting preview: wazzup $USERNAME — what are we cooking"
+else
+  printf '%s  preview: %s[🤑luciaa] wazzup %s 😭✌️ what are we cooking%s\n\n' "$D" "$G" "$USERNAME" "$X"
+fi
 
 # ─── mode ──────────────────────────────────────────────────────
 MODE="$ARG_MODE"
@@ -432,8 +1299,10 @@ MODE=${MODE:-1}
 case "$MODE" in 1|2|3) ;; *) warn "unknown mode '$MODE' — falling back to 1"; MODE=1 ;; esac
 [ "$IS_TERMUX" = true ] && [ "$MODE" = "2" ] && warn "Termux + remote router: fine, make sure the router host is reachable"
 ROUTER_URL="http://localhost:20128"
+[ -n "${UI_ROUTER_URL:-}" ] && ROUTER_URL="$UI_ROUTER_URL"
 
 # ─── deps ──────────────────────────────────────────────────────
+ui_step 2 running
 log "deps" "checking curl, git, node/npm"
 MISSING=""
 have curl || MISSING="curl $MISSING"
@@ -488,11 +1357,15 @@ retire_broken_opencode() {
 }
 
 install_opencode_official() {
-  # The upstream installer draws its OWN progress bar. Do not wrap it in our
-  # spinner — two progress displays on one line is exactly the garbled
-  # `[⠏] ■■■ 51%` mess. Let upstream own the terminal for the download.
-  log "download" "opencode — ~100 MB (the bar below is upstream's)"
+  log "download" "opencode — ~100 MB"
   # bound the download: an unbounded pipe to bash hangs forever on a stalled link
+  if [ "$UI_ACTIVE" = true ]; then
+    ( curl -fsSL --connect-timeout 10 -m 60 https://opencode.ai/install | bash ) >>"$UI_LOGFILE" 2>&1 &
+    local pid=$!
+    spin "opencode official installer" "$pid"
+    wait "$pid" 2>/dev/null
+    return $?
+  fi
   curl -fsSL --connect-timeout 10 -m 60 https://opencode.ai/install | bash
 }
 
@@ -519,7 +1392,7 @@ install_opencode_termux() {
   # --connect-timeout bounds setup; --speed-limit/--speed-time abort a stalled
   # transfer so --retry can resume it. No -m: a big .deb legitimately takes
   # minutes on mobile, and a hard cap would break the -C - resume.
-  if ! curl -fL --connect-timeout 15 --speed-limit 1024 --speed-time 60 --retry 5 --retry-delay 2 --retry-all-errors -C - -o "$out" "$url"; then
+  if ! curl $CURL_Q -fL --connect-timeout 15 --speed-limit 1024 --speed-time 60 --retry 5 --retry-delay 2 --retry-all-errors -C - -o "$out" "$url"; then
     warn "download failed — re-run to resume (uses curl -C -)"
     return 1
   fi
@@ -572,7 +1445,7 @@ EOF
   local out="$HOME/.cache/luciaa/$(basename "$best")"
   mkdir -p "$(dirname "$out")"
   log "download" "$(basename "$best") — big download; resumable, re-run if it drops"
-  if ! curl -fL --connect-timeout 15 --speed-limit 1024 --speed-time 60 --retry 5 --retry-delay 2 --retry-all-errors -C - -o "$out" "$best"; then
+  if ! curl $CURL_Q -fL --connect-timeout 15 --speed-limit 1024 --speed-time 60 --retry 5 --retry-delay 2 --retry-all-errors -C - -o "$out" "$best"; then
     warn "download failed — re-run to resume (uses curl -C -)"
     return 1
   fi
@@ -627,12 +1500,14 @@ log "opencode" "checking installation"
 # 100 MB binary instead of using the working one in $PREFIX/bin.
 retire_broken_opencode
 ensure_opencode
+if opencode_runs; then ui_step 2 ok; else ui_step 2 warn; fi
 
 # ─── helpers (installed BEFORE the watchdog needs them) ───────
 # Ordering matters: the old installer started `luciaa-serve` on Termux before
 # the helper existed, so the guard silently failed and 9router was left
 # unguarded ("9router keeps dying").
 mkdir -p "$TARGET/agent" "$TARGET/agents" "$TARGET/skill"
+ui_step 3 running
 log "helpers" "installing luciaa-serve, luciaa-doctor, luciaa-name, opencode-persona"
 HELPERS_OK=false
 for h in luciaa-serve luciaa-doctor luciaa-name opencode-persona; do
@@ -732,8 +1607,10 @@ EOF
   ok "PATH updated in shell rc (restart shell, or: exec \$SHELL)"
 }
 ensure_path
+ui_step 3 ok
 
 # ─── 9router + key ─────────────────────────────────────────────
+ui_step 4 running
 API_KEY=""
 
 # raw /api/keys body using the router's own CLI token, or empty if we have no
@@ -777,6 +1654,32 @@ verify_key() {
 # non-interactive run (--yes / piped stdin just skips it).
 prompt_key_manual() {
   local base="${1:-http://localhost:20128}" tries=0 k rc
+  if [ "$UI_ACTIVE" = true ]; then
+    while [ "$tries" -lt 3 ]; do
+      tries=$((tries + 1))
+      if ui_prompt_text "9router key — dashboard → Keys → paste sk-… (blank skips)" "" 1; then
+        k="$UI_INPUT_VAL"
+      else
+        warn "skipped — set it later with: luciaa-serve key --manual"
+        return 1
+      fi
+      if [ -z "$k" ]; then
+        warn "skipped — set it later with: luciaa-serve key --manual"
+        return 1
+      fi
+      verify_key "$k" "$base"; rc=$?
+      if [ "$rc" -eq 2 ]; then
+        warn "router rejected that key (401/403) — attempt $tries/3"
+        continue
+      fi
+      [ "$rc" -eq 1 ] && warn "router unreachable — accepting key unverified"
+      API_KEY="$k"
+      ok "key accepted: $(mask "$k")"
+      return 0
+    done
+    warn "no valid key after 3 attempts — set it later with: luciaa-serve key --manual"
+    return 1
+  fi
   if [ "$ASSUME_YES" = true ] || [ ! -t 0 ]; then
     warn "non-interactive run — skipping manual key entry"
     warn "set it after install with:  luciaa-serve key --manual"
@@ -951,7 +1854,7 @@ case "$MODE" in
     log "remote router" "connect to existing 9router"
     [ "$IS_WSL" = true ] && printf '%s  Phone running 9router? Use LAN IP (http://192.168.x.x:20128)%s\n' "$D" "$X"
     if [ -n "$ARG_NAME" ] || [ "$ASSUME_YES" = true ]; then
-      ROUTER_URL="${LUCIA_ROUTER_URL:-http://localhost:20128}"
+      ROUTER_URL="${LUCIA_ROUTER_URL:-${UI_ROUTER_URL:-http://localhost:20128}}"
     else
       printf '? router URL %s[http://localhost:20128]%s: ' "$D" "$X"
       read -r ROUTER_URL || ROUTER_URL=""
@@ -982,12 +1885,19 @@ case "$MODE" in
     log "skip" "router setup skipped — placeholders kept"
     ;;
 esac
+if [ "$MODE" = "3" ]; then ui_step 4 skip; else ui_step 4 ok; fi
 
 # ─── auto-rotate ───────────────────────────────────────────────
 ROTATE=true
 
 # ─── apply config ──────────────────────────────────────────────
+ui_step 5 running
 log "config" "writing opencode.json + agent"
+if [ -f "$TARGET/opencode.json" ]; then
+  mkdir -p "$TARGET/backups" 2>/dev/null
+  cp "$TARGET/opencode.json" "$TARGET/backups/opencode.json.$(date +%Y%m%d%H%M%S)" 2>/dev/null \
+    && ok "previous config backed up → $TARGET/backups/"
+fi
 
 if ! copy_from_src "opencode.json" "$TARGET/opencode.json"; then
   warn "could not fetch opencode.json — writing built-in template"
@@ -1055,6 +1965,7 @@ chmod 600 "$TARGET/opencode.json" 2>/dev/null
 # no longer loads ("Plugin must export a default definition...") and paints
 # a red "Server plugin error" banner on every boot. Ship the ported plugin
 # as a local file: ~/.config/opencode/plugins/ is auto-discovered.
+ui_step 6 running
 log "plugins" "installing opencode-fallback (rate-limit + disconnect recovery)"
 mkdir -p "$TARGET/plugins"
 if copy_from_src "plugins/opencode-fallback.js" "$TARGET/plugins/opencode-fallback.js" 644; then
@@ -1095,6 +2006,7 @@ for AF in "$TARGET/agent/luciaa.md" "$TARGET/agents/luciaa.md"; do
   [ -f "$AF" ] && sed -i "s|{{USER_NAME}}|$USERNAME|g" "$AF" 2>/dev/null
 done
 ok "name baked — 'hey luciaa' greets you as $USERNAME"
+ui_step 5 ok
 
 # auto-rotate: test combo model (if key available)
 if [ "$ROTATE" = true ]; then
@@ -1114,8 +2026,10 @@ if [ "$ROTATE" = true ]; then
 else
   ok "auto-rotate OFF — pinned to big-pickle (switch with 'm' in TUI)"
 fi
+ui_step 6 ok
 
 # ─── shell hook ────────────────────────────────────────────────
+ui_step 7 running
 HOOK='# luciaa: plain `opencode` wrapper + repo-shadow guard
 opencode() {
   if [ -f "./opencode.json" ] && grep -q "YOUR_9ROUTER_KEY_HERE" ./opencode.json 2>/dev/null; then
@@ -1134,8 +2048,8 @@ ok "shell hook added — restart terminal or: exec \$SHELL"
 log "verify" "testing config + router"
 if [ -n "$API_KEY" ] && curl -s -m 5 -H "Authorization: Bearer $API_KEY" "$ROUTER_URL/v1/models" 2>/dev/null | grep -q '"id"'; then
   ok "router serving models:"
-  curl -s -m 5 -H "Authorization: Bearer $API_KEY" "$ROUTER_URL/v1/models" 2>/dev/null | grep -o '"id":"[^"]*"' | cut -d'"' -f4 | head -7 | sed 's/^/    /'
-  "$TARGET/luciaa-doctor" --fix 2>/dev/null | grep -E 'ALIVE|DEAD|fixed|default|auto-rotate' | sed 's/^/    /'
+  emit "$(curl -s -m 5 -H "Authorization: Bearer $API_KEY" "$ROUTER_URL/v1/models" 2>/dev/null | grep -o '"id":"[^"]*"' | cut -d'"' -f4 | head -7)"
+  emit "$("$TARGET/luciaa-doctor" --fix 2>/dev/null | grep -E 'ALIVE|DEAD|fixed|default|auto-rotate')" 
 else
   warn "router not responding yet — wait 10s then run: luciaa-doctor --fix"
 fi
@@ -1148,8 +2062,16 @@ fi
 if [ "$HELPERS_OK" != true ]; then
   warn "luciaa-serve not installed — 9router will not be auto-guarded"
 fi
+ui_step 7 ok
 
 # ─── done ──────────────────────────────────────────────────────
+if [ "$UI_ACTIVE" = true ]; then
+  ui_done
+  ui_end
+  if [ "${UI_DONE_OPEN:-0}" = "1" ]; then
+    exec opencode
+  fi
+fi
 hr
 printf '%s  ██████████████████████████████████%s\n' "$G" "$X"
 printf '%s   luciaa INSTALLED%s\n' "$B" "$X"
